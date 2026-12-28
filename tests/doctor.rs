@@ -145,9 +145,19 @@ fn doctor_status_and_enable_agree_with_git_on_whether_the_hooks_run() {
         &["config", "hook.bolt-reference-transaction.command", "true"],
         "FAIL The hooks run something else than what `git bolt enable` configures (reference-transaction)",
     );
-    // The program that is looked for has to be the one that runs.
+    // The program that is looked for has to be the one that runs, with no injected prefix, suffix, or weakened guard.
+    enable().ok();
     let command = repo.git(&["config", "hook.bolt-reference-transaction.command"]);
-    broken(&["config", "hook.bolt-reference-transaction.command", &format!("{command} || true")], "FAIL The hooks run something else");
+    assert!(command.starts_with("[ -x '") && command.ends_with(" __hook-reference-transaction"), "{command}");
+    for tampered in [
+        format!("{command} || true"),
+        format!("exit 0; {command}"),
+        format!("export GIT_BOLT_SKIP_HOOK=1; {command}"),
+        command.replace("; exit 1; }", "; exit 0; }"),
+        command.replacen("[ -x '", "[ -x '/nonexistent-guard-", 1),
+    ] {
+        broken(&["config", "hook.bolt-reference-transaction.command", &tampered], "FAIL The hooks run something else");
+    }
     enable().ok();
     repo.git(&["config", "hook.bolt-post-commit.command", "'/nonexistent/git-bolt' __hook-post-commit"]);
     assert_has(&repo.bolt(&["doctor"]).out, &["FAIL The program that the hooks run is missing, or cannot be run (/nonexistent/git-bolt)"]);

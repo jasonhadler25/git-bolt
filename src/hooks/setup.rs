@@ -44,24 +44,60 @@ fn command(exe: &str, event: &str, global: bool, events: &[&str]) -> String {
     format!("[ -x {exe} ] || {{ {hint}; exit 1; }}; exec {exe} __hook-{event}")
 }
 
-/// The program that the command of a hook runs in the end, if that is what `git bolt enable` of any
-/// version writes.
+/// Reads one POSIX single-quoted token (`'...'`, with `'\''` for an embedded `'`) from the start of `s`,
+/// returning `(raw_quoted, decoded, rest)`.
+fn take_single_quoted(s: &str) -> Option<(&str, String, &str)> {
+    let mut cur = s.strip_prefix('\'')?;
+    let mut decoded = String::new();
+    while let Some(idx) = cur.find('\'') {
+        decoded.push_str(&cur[..idx]);
+        cur = &cur[idx + 1..];
+        if let Some(after) = cur.strip_prefix("\\''") {
+            decoded.push('\'');
+            cur = after;
+        } else {
+            let consumed = s.len() - cur.len();
+            return Some((&s[..consumed], decoded, cur));
+        }
+    }
+    None
+}
+
+/// An unquoted executable token for legacy bare hook commands, rejecting whitespace and shell metacharacters.
+fn unquoted_exe(s: &str) -> Option<String> {
+    let ok = !s.is_empty()
+        && !s.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '*' | '?' | '[' | ']' | '~' | '#' | '=')
+        });
+    ok.then(|| s.to_owned())
+}
+
+/// The program that the command of a hook runs, if and only if the whole command matches what
+/// `git bolt enable` writes (either the guarded `[ -x <exe> ] || { printf ...; exit 1; }; exec <exe> __hook-<event>`
+/// form or the legacy bare `[exec ]<exe> __hook-<event>` form). Any injected prefix, suffix,
+/// tampered fallback, mismatched guard path, or shell metacharacter returns `None`.
 fn program_of(command: &str, event: &str) -> Option<String> {
     let before = command.trim().strip_suffix(&format!(" __hook-{event}"))?;
-    let starts_here = |at: usize| {
-        let front = before[..at].strip_suffix("exec ").unwrap_or(&before[..at]);
-        front.is_empty() || front.ends_with("; ")
-    };
-    // A path in quotes can have everything in it that is between two commands elsewhere.
-    let quoted = before.match_indices('\'').filter(|(at, _)| starts_here(*at)).find_map(|(at, _)| {
-        let path = before[at..].strip_prefix('\'')?.strip_suffix('\'')?;
-        (!path.replace("'\\''", "").contains('\'')).then(|| path.replace("'\\''", "'"))
-    });
-    quoted.or_else(|| {
-        let program = before.rsplit_once("; ").map_or(before, |(_, last)| last);
-        let program = program.strip_prefix("exec ").unwrap_or(program);
-        (!program.contains(|c: char| c.is_whitespace() || c == '\'')).then(|| program.to_owned())
-    })
+    if let Some(rest) = before.strip_prefix("[ -x ") {
+        let (q_exe, exe, after_exe) = take_single_quoted(rest)?;
+        if exe.is_empty() {
+            return None;
+        }
+        let after_prefix = after_exe.strip_prefix(" ] || { printf 'git-bolt: %s ")?;
+        let (msg, after_msg) = after_prefix.split_once("' ")?;
+        let msg_ok = msg.starts_with("is missing") && msg.bytes().all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'\'' | b'%'));
+        if !msg_ok {
+            return None;
+        }
+        let expected_tail = format!("{q_exe} >&2; exit 1; }}; exec {q_exe}");
+        return (after_msg == expected_tail).then_some(exe);
+    }
+    let prog = before.strip_prefix("exec ").unwrap_or(before);
+    if prog.starts_with('\'') {
+        let (_, exe, rest) = take_single_quoted(prog)?;
+        return (rest.is_empty() && !exe.is_empty()).then_some(exe);
+    }
+    unquoted_exe(prog)
 }
 
 pub(super) fn runs_configured_hooks(git: &Path) -> bool {
@@ -199,20 +235,70 @@ mod tests {
 
     #[test]
     fn the_program_is_found_in_the_command_of_every_version() {
-        for exe in ["/opt/my 'dir'/git-bolt", "/opt/Build; Tools/git-bolt", "/opt/a'; exec 'b/git-bolt", "/usr/bin/git-bolt"] {
+        for exe in [
+            "/opt/my 'dir'/git-bolt",
+            "/opt/Build; Tools/git-bolt",
+            "/opt/a'; exec 'b/git-bolt",
+            "/opt/a ] || { printf 'git-bolt: %s /git-bolt",
+            r"/opt/dir\(1)/git-bolt",
+            "C:/Program Files (x86)/git-bolt/git-bolt.exe",
+            "/usr/bin/git-bolt",
+        ] {
             for (global, events) in [(true, &EVENTS[..]), (false, &[VERIFY])] {
                 assert_eq!(program_of(&command(exe, VERIFY, global, events), VERIFY).as_deref(), Some(exe));
             }
         }
-        for (old, program) in
-            [("'/usr/bin/git-bolt' __hook-post-commit", "/usr/bin/git-bolt"), ("exec /usr/bin/git-bolt __hook-post-commit", "/usr/bin/git-bolt")]
-        {
+        // Golden fixtures from v2-v4 (4-event removal hint), v5 (single-event removal hint), and v6.
+        let v2_to_v4 = "[ -x '/usr/local/bin/git-bolt' ] || { printf 'git-bolt: %s is missing or not executable, so this Git operation is blocked. Reinstall git-bolt, or remove its hooks with: for e in post-commit post-merge post-rewrite reference-transaction; do git config --global --remove-section hook.bolt-$e; done\\n' '/usr/local/bin/git-bolt' >&2; exit 1; }; exec '/usr/local/bin/git-bolt' __hook-reference-transaction";
+        let v5 = "[ -x '/usr/local/bin/git-bolt' ] || { printf 'git-bolt: %s is missing or not executable, so this Git operation is blocked. Reinstall git-bolt, or remove its hooks with: git config --global --remove-section hook.bolt-reference-transaction\\n' '/usr/local/bin/git-bolt' >&2; exit 1; }; exec '/usr/local/bin/git-bolt' __hook-reference-transaction";
+        let v6 = "[ -x '/usr/local/bin/git-bolt' ] || { printf 'git-bolt: %s is missing, so this Git operation is stopped. Install git-bolt again, or take its hooks out with: git config --global --remove-section hook.bolt-reference-transaction\\n' '/usr/local/bin/git-bolt' >&2; exit 1; }; exec '/usr/local/bin/git-bolt' __hook-reference-transaction";
+        for historical in [v2_to_v4, v5, v6] {
+            assert_eq!(program_of(historical, VERIFY).as_deref(), Some("/usr/local/bin/git-bolt"));
+        }
+        // v1 single-quoted and legacy bare forms (including Windows forward-slash paths).
+        for (old, program) in [
+            ("'/usr/bin/git-bolt' __hook-post-commit", "/usr/bin/git-bolt"),
+            ("'C:/Program Files (x86)/git-bolt/git-bolt.exe' __hook-post-commit", "C:/Program Files (x86)/git-bolt/git-bolt.exe"),
+            ("/usr/bin/git-bolt __hook-post-commit", "/usr/bin/git-bolt"),
+            ("C:/Tools/git-bolt.exe __hook-post-commit", "C:/Tools/git-bolt.exe"),
+            ("exec /usr/bin/git-bolt __hook-post-commit", "/usr/bin/git-bolt"),
+            ("exec C:/Tools/git-bolt.exe __hook-post-commit", "C:/Tools/git-bolt.exe"),
+            ("exec '/opt/my '\\''dir'\\''/git-bolt' __hook-post-commit", "/opt/my 'dir'/git-bolt"),
+        ] {
             assert_eq!(program_of(old, "post-commit").as_deref(), Some(program));
             assert_eq!(program_of(old, VERIFY), None);
         }
         let right = command("/usr/bin/git-bolt", VERIFY, false, &EVENTS);
-        let not_ours = ["env A=1 git-bolt", "/usr/bin/'git'-bolt", "'/usr/bin/'my' git-bolt'"].map(|program| format!("{program} __hook-{VERIFY}"));
-        for changed in [format!("{right} || true"), right.replace("; exec '", "; exec true '"), right.replace(" __hook-", " ")].iter().chain(&not_ours) {
+        let not_ours = [
+            "env A=1 git-bolt",
+            "/usr/bin/'git'-bolt",
+            "'/usr/bin/'my' git-bolt'",
+            "''",
+            "exit 0; exec '/usr/bin/git-bolt'",
+            "export GIT_BOLT_SKIP_HOOK=1; exec '/usr/bin/git-bolt'",
+            "exit 0\nexec '/usr/bin/git-bolt'",
+            "GIT_BOLT_SKIP_HOOK=1 /usr/bin/git-bolt",
+            "true&&/usr/bin/git-bolt",
+            "$(evil)",
+            "`evil`",
+            "a=1;/usr/bin/git-bolt",
+        ]
+        .map(|program| format!("{program} __hook-{VERIFY}"));
+        let tampered = [
+            format!("{right} || true"),
+            format!("exit 0; {right}"),
+            format!("export GIT_BOLT_SKIP_HOOK=1; {right}"),
+            right.replace("; exec '", "; exec true '"),
+            right.replace(" __hook-", " "),
+            right.replace("; exit 1; }", "; exit 0; }"),
+            right.replace("; exit 1; }", "; evil; exit 1; }"),
+            right.replace("[ -x '/usr/bin/git-bolt'", "[ -x '/bin/true'"),
+            right.replace("] || {", "] && exit 0; { "),
+            right.replace("is missing", "' && evil; printf 'is missing"),
+            right.replace("is missing", "is missing %s"),
+            right.replace("is missing", "is missing\nevil"),
+        ];
+        for changed in tampered.iter().chain(&not_ours) {
             assert_eq!(program_of(changed, VERIFY), None, "{changed}");
         }
     }
