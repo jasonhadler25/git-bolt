@@ -7,7 +7,7 @@
 use super::{NAMES_AT, PackIndex};
 use crate::fsutil::is_there;
 use crate::git::{GitOid, ObjectFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,17 +74,25 @@ pub(crate) fn verify_midx(pack_dir: &Path, packs: &[(PathBuf, &PackIndex)], form
     }
     let mut offsets: HashMap<OsString, PackOffsets> = HashMap::new();
     if has_flat {
-        check_layer(&flat, format, &by_name, &mut offsets)?;
+        check_layer(&flat, format, &by_name, &mut offsets, None)?;
     }
     if has_chain {
         let chain_file = chain_dir.join("multi-pack-index-chain");
         let text = fs::read_to_string(&chain_file).map_err(|e| format!("read {}: {e}", chain_file.display()))?;
-        for line in text.lines().filter(|l| !l.is_empty()) {
-            if !is_chain_hash(line, format) {
-                return Err(format!("{}: invalid multi-pack-index-chain entry {line:?}", chain_file.display()));
+        if !text.is_empty() {
+            let mut seen_layers = HashSet::new();
+            let body = text.strip_suffix('\n').unwrap_or(&text);
+            for line in body.split('\n') {
+                if !is_chain_hash(line, format) {
+                    return Err(format!("{}: invalid multi-pack-index-chain entry {line:?}", chain_file.display()));
+                }
+                if !seen_layers.insert(line) {
+                    return Err(format!("{}: duplicate multi-pack-index-chain entry {line:?}", chain_file.display()));
+                }
+                let expected_trailer = GitOid::from_hex(line, format).expect("validated hex matches format");
+                let layer = chain_dir.join(format!("multi-pack-index-{line}.midx"));
+                check_layer(&layer, format, &by_name, &mut offsets, Some(&expected_trailer))?;
             }
-            let layer = chain_dir.join(format!("multi-pack-index-{line}.midx"));
-            check_layer(&layer, format, &by_name, &mut offsets)?;
         }
     }
     Ok(())
@@ -100,6 +108,7 @@ fn check_layer(
     format: ObjectFormat,
     by_name: &HashMap<OsString, (&Path, &PackIndex)>,
     offsets: &mut HashMap<OsString, PackOffsets>,
+    expected_trailer: Option<&GitOid>,
 ) -> Result<(), String> {
     let bad = |why: &str| format!("{}: {why}", path.display());
     let width = format.oid_len();
@@ -118,6 +127,11 @@ fn check_layer(
     let data_end = raw.len() - width;
     if table_end > data_end {
         return Err(bad("truncated chunk table"));
+    }
+    if let Some(expected) = expected_trailer
+        && &raw[data_end..] != expected.as_bytes()
+    {
+        return Err(bad("multi-pack-index trailer does not match chain entry"));
     }
     let mut entries = Vec::with_capacity(num_chunks + 1);
     let mut prev_off = table_end as u64;
@@ -174,15 +188,17 @@ fn check_layer(
     if oidf.len() != 1024 {
         return Err(bad("invalid OIDF chunk size"));
     }
-    let mut prev_count = 0u32;
-    for chunk in oidf.chunks_exact(4) {
-        let c = u32::from_be_bytes(chunk.try_into().unwrap());
+    let mut counts = [0usize; 256];
+    let mut prev_count = 0usize;
+    for (slot, chunk) in counts.iter_mut().zip(oidf.chunks_exact(4)) {
+        let c = usize::try_from(u32::from_be_bytes(chunk.try_into().unwrap())).map_err(|_| bad("OID count overflow"))?;
         if c < prev_count {
             return Err(bad("non-monotonic OIDF fanout"));
         }
+        *slot = c;
         prev_count = c;
     }
-    let n_oids = usize::try_from(prev_count).map_err(|_| bad("OID count overflow"))?;
+    let n_oids = prev_count;
     if n_oids == 0 {
         return Ok(());
     }
@@ -223,6 +239,12 @@ fn check_layer(
         let pack_off = &offsets[pack_name];
         if !pack_idx.find(&oid).any(|slot| pack_off.offset(slot) == Some(offset)) {
             return Err(bad(&format!("disagrees with {} on object {}", pack_name.to_string_lossy(), oid.to_hex())));
+        }
+    }
+    for (first, &end) in counts.iter().enumerate() {
+        let start = if first == 0 { 0 } else { counts[first - 1] };
+        if start < end && (oidl[start * width] != first as u8 || oidl[(end - 1) * width] != first as u8) {
+            return Err(bad("OIDF fanout disagrees with OIDL"));
         }
     }
     Ok(())
@@ -317,12 +339,29 @@ mod tests {
         let err = verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap_err();
         assert!(err.contains("invalid multi-pack-index-chain entry"), "got: {err}");
 
-        // Valid-looking non-lowercase / wrong-length entries are also rejected.
-        for bad_entry in ["deadbeef", &"A".repeat(40), &"0".repeat(64)] {
+        // Valid-looking non-lowercase / wrong-length / blank / CRLF entries are also rejected.
+        for bad_entry in ["deadbeef", &"A".repeat(40), &"0".repeat(64), "", &format!("{}\r", "0".repeat(40))] {
             fs::write(chain_dir.join("multi-pack-index-chain"), format!("{bad_entry}\n")).unwrap();
             let err = verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap_err();
             assert!(err.contains("invalid multi-pack-index-chain entry"), "entry {bad_entry:?} gave: {err}");
         }
+
+        // Duplicate entries and filename-to-trailer checksum mismatch fail closed.
+        let h = "11".repeat(20);
+        let mut layer = minimal_midx(ObjectFormat::Sha1, 0, None);
+        let len = layer.len();
+        layer[len - 20..].fill(0x22); // mismatched trailer
+        fs::write(chain_dir.join(format!("multi-pack-index-{h}.midx")), &layer).unwrap();
+        fs::write(chain_dir.join("multi-pack-index-chain"), format!("{h}\n")).unwrap();
+        let err = verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("multi-pack-index trailer does not match chain entry"), "got: {err}");
+
+        layer[len - 20..].fill(0x11); // matching trailer
+        fs::write(chain_dir.join(format!("multi-pack-index-{h}.midx")), &layer).unwrap();
+        verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap();
+        fs::write(chain_dir.join("multi-pack-index-chain"), format!("{h}\n{h}\n")).unwrap();
+        let err = verify_midx(&pack_dir, &[], ObjectFormat::Sha1).unwrap_err();
+        assert!(err.contains("duplicate multi-pack-index-chain entry"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

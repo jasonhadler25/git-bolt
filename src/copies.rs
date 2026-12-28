@@ -205,6 +205,9 @@ impl PackIndex {
 pub(crate) enum Store {
     /// The loose objects in this `objects` directory, plus any non-canonical (e.g. uppercase) on-disk paths.
     Loose(PathBuf, BTreeMap<GitOid, PathBuf>),
+    /// An additional case-variant loose object file for one specific ID in an `objects` directory
+    /// that already had another copy of that ID.
+    LooseFile(GitOid, PathBuf),
     /// The pack with this index.
     Pack(PathBuf),
 }
@@ -336,6 +339,7 @@ impl Unequal {
     pub(crate) fn error(&self, oid: &GitOid) -> StoreError {
         let name = |store: &Store| match store {
             Store::Loose(objects, actual) => show_path(actual.get(oid).map_or_else(|| loose_path(objects, oid), PathBuf::clone).as_path()),
+            Store::LooseFile(_, path) => show_path(path),
             Store::Pack(index) => show_path(&pack_for_index(index).unwrap_or_else(|| index.with_extension("pack"))),
         };
         let places = self
@@ -405,6 +409,15 @@ impl View {
                     let src = actual.get(oid).cloned().unwrap_or_else(|| loose_path(objects, oid));
                     let link = loose_path(&to("objects"), oid);
                     fs::create_dir_all(link.parent().unwrap_or(dir.path())).and_then(|()| link_file(&src, &link)).map_err(failed)?;
+                }
+            }
+            Store::LooseFile(target, src) => {
+                for oid in oids {
+                    if oid != target {
+                        return Err(format!("loose file store for {} asked for {}", target.to_hex(), oid.to_hex()));
+                    }
+                    let link = loose_path(&to("objects"), oid);
+                    fs::create_dir_all(link.parent().unwrap_or(dir.path())).and_then(|()| link_file(src, &link)).map_err(failed)?;
                 }
             }
             Store::Pack(index) => {
@@ -746,7 +759,10 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
         }
         pack_dirs.push((dir, dir_packs));
 
+        let base_store = stores.len();
         let mut actual_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
+        let mut seen_loose: HashSet<GitOid> = HashSet::new();
+        let mut extra_loose: Vec<(GitOid, PathBuf)> = Vec::new();
         for sub in names_in(&objects)? {
             let Some(sub_str) = sub.to_str() else { continue };
             if sub_str.len() != 2 || !sub_str.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -764,13 +780,15 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
                 }
                 let full_lower = format!("{sub_lower}{}", rest_str.to_ascii_lowercase());
                 let Ok(oid) = GitOid::from_hex(&full_lower, format) else { continue };
-                if sub_str != sub_lower || rest_str != rest_str.to_ascii_lowercase() {
-                    actual_paths.insert(oid, sub_dir.join(&rest));
-                }
-                loose.push((oid, stores.len()));
+                let is_noncanonical = sub_str != sub_lower || rest_str != rest_str.to_ascii_lowercase();
+                register_loose_entry(oid, sub_dir.join(&rest), is_noncanonical, base_store, &mut seen_loose, &mut actual_paths, &mut loose, &mut extra_loose);
             }
         }
         stores.push(Store::Loose(objects, actual_paths));
+        for (oid, path) in extra_loose {
+            loose.push((oid, stores.len()));
+            stores.push(Store::LooseFile(oid, path));
+        }
     }
     let unequal = Copies::among(&packs, loose).compare(&stores, format);
     if unequal.values().any(Unequal::is_different) {
@@ -781,6 +799,31 @@ fn look_for_unequal(repo: &GitRepo) -> Result<BTreeMap<GitOid, Unequal>, String>
         verify_midx(&dir, &refs, format)?;
     }
     Ok(unequal)
+}
+
+/// Record one discovered loose-object file in an `objects/` directory. The first path seen for `oid`
+/// lives in `base_store` (`Store::Loose`); any additional case-variant path for the same `oid` in the
+/// same `objects/` directory is placed in `extra_loose` so it gets its own `Store::LooseFile` and
+/// cannot shadow the canonical lowercase copy.
+#[allow(clippy::too_many_arguments)]
+fn register_loose_entry(
+    oid: GitOid,
+    path: PathBuf,
+    is_noncanonical: bool,
+    base_store: usize,
+    seen: &mut HashSet<GitOid>,
+    actual_paths: &mut BTreeMap<GitOid, PathBuf>,
+    loose: &mut Vec<(GitOid, usize)>,
+    extra_loose: &mut Vec<(GitOid, PathBuf)>,
+) {
+    if seen.insert(oid) {
+        if is_noncanonical {
+            actual_paths.insert(oid, path);
+        }
+        loose.push((oid, base_store));
+    } else {
+        extra_loose.push((oid, path));
+    }
 }
 
 /// The names of what is in a directory, if that is there.
@@ -934,6 +977,105 @@ mod tests {
                 assert_eq!(Copies::among(&packs, loose).0, expected, "{format:?} round {round}");
             }
             assert!(found > 500, "{format:?} {found}");
+        }
+    }
+
+    #[test]
+    fn case_variant_loose_files_cannot_shadow_each_other_or_a_pack() {
+        let dir = TempDir::create("loose-shadow").unwrap();
+        let run_git = |args: &[&str], stdin: Option<&[u8]>| -> String {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(dir.path()).args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            if stdin.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            }
+            let mut child = cmd.spawn().unwrap();
+            if let Some(bytes) = stdin {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run_git(&["init", "--bare", "-q", "--object-format=sha1"], None);
+        let good_hex = run_git(&["hash-object", "-w", "--stdin"], Some(b"good\n"));
+        let evil_hex = run_git(&["hash-object", "-w", "--stdin"], Some(b"evil\n"));
+        let pack_stem = run_git(&["pack-objects", "-q", "objects/pack/pack"], Some(format!("{good_hex}\n").as_bytes()));
+        let pack_idx_path = dir.path().join(format!("objects/pack/pack-{pack_stem}.idx"));
+        let oid = GitOid::from_hex(&good_hex, ObjectFormat::Sha1).unwrap();
+        let good_src = dir.path().join("objects").join(&good_hex[..2]).join(&good_hex[2..]);
+        let evil_src = dir.path().join("objects").join(&evil_hex[..2]).join(&evil_hex[2..]);
+
+        // Put canonical `objects/<aa>/<bb..>` containing `evil` alongside a separate decoy file
+        // containing `good` (simulating `objects/AB/<bb..>` on a case-sensitive filesystem), and
+        // test both discovery orders with and without a pack containing `good`.
+        let fake_objects = dir.path().join("fake-objects");
+        let canonical_dst = loose_path(&fake_objects, &oid);
+        fs::create_dir_all(canonical_dst.parent().unwrap()).unwrap();
+        fs::copy(&evil_src, &canonical_dst).unwrap();
+        let decoy_good = dir.path().join("decoy-good");
+        fs::copy(&good_src, &decoy_good).unwrap();
+
+        for (with_pack, canonical_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut stores = Vec::new();
+            let mut packs = Vec::new();
+            if with_pack {
+                packs.push((stores.len(), PackIndex::read(&pack_idx_path, ObjectFormat::Sha1).unwrap()));
+                stores.push(Store::Pack(pack_idx_path.clone()));
+            }
+            let mut loose = Vec::new();
+            let base_store = stores.len();
+            let mut actual_paths = BTreeMap::new();
+            let mut seen = HashSet::new();
+            let mut extra_loose = Vec::new();
+            let entries = if canonical_first {
+                [(canonical_dst.clone(), false), (decoy_good.clone(), true)]
+            } else {
+                [(decoy_good.clone(), true), (canonical_dst.clone(), false)]
+            };
+            for (path, noncanonical) in entries {
+                register_loose_entry(oid, path, noncanonical, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
+            }
+            stores.push(Store::Loose(fake_objects.clone(), actual_paths));
+            for (extra_oid, path) in extra_loose {
+                loose.push((extra_oid, stores.len()));
+                stores.push(Store::LooseFile(extra_oid, path));
+            }
+            let unequal = Copies::among(&packs, loose).compare(&stores, ObjectFormat::Sha1);
+            assert!(unequal.get(&oid).is_some_and(Unequal::is_different), "with_pack={with_pack} canonical_first={canonical_first}");
+            let msg = unequal[&oid].error(&oid).message;
+            assert!(msg.contains("decoy-good"), "error must list decoy path: {msg}");
+        }
+
+        // Identical duplicate case-variant loose copies (with and without matching pack) remain accepted.
+        let canonical_good_dir = dir.path().join("fake-objects-good");
+        let canonical_good = loose_path(&canonical_good_dir, &oid);
+        fs::create_dir_all(canonical_good.parent().unwrap()).unwrap();
+        fs::copy(&good_src, &canonical_good).unwrap();
+        for with_pack in [true, false] {
+            let mut stores = Vec::new();
+            let mut packs = Vec::new();
+            if with_pack {
+                packs.push((stores.len(), PackIndex::read(&pack_idx_path, ObjectFormat::Sha1).unwrap()));
+                stores.push(Store::Pack(pack_idx_path.clone()));
+            }
+            let base_store = stores.len();
+            let mut loose = Vec::new();
+            let mut actual_paths = BTreeMap::new();
+            let mut seen = HashSet::new();
+            let mut extra_loose = Vec::new();
+            register_loose_entry(oid, canonical_good.clone(), false, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
+            register_loose_entry(oid, decoy_good.clone(), true, base_store, &mut seen, &mut actual_paths, &mut loose, &mut extra_loose);
+            stores.push(Store::Loose(canonical_good_dir.clone(), actual_paths));
+            for (extra_oid, path) in extra_loose {
+                loose.push((extra_oid, stores.len()));
+                stores.push(Store::LooseFile(extra_oid, path));
+            }
+            assert!(
+                Copies::among(&packs, loose).compare(&stores, ObjectFormat::Sha1).is_empty(),
+                "identical duplicate loose copies should be accepted (with_pack={with_pack})"
+            );
         }
     }
 }

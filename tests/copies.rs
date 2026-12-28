@@ -392,3 +392,118 @@ fn crafted_midx_huge_pack_count_and_chain_traversal_fail_closed() {
         assert_has(&repo.bolt(&["verify"]).fails(1), &["invalid multi-pack-index-chain entry"]);
     }
 }
+
+/// Poisoned `OIDF` fanout buckets (still monotonic, with sorted `OIDL` and matching `.idx` offsets)
+/// and malformed `multi-pack-index-chain` files (blank lines, CRLF, duplicate layers, or mismatched
+/// layer trailer checksums) must fail closed during `verify_midx`.
+#[test]
+fn poisoned_midx_oidf_fanout_and_chain_anomalies_fail_closed() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("midx-oidf");
+    repo.commit("a.txt", "hello\n");
+    // Add an extra blob so we can shift an OIDF bucket boundary without necessarily breaking HEAD lookup first.
+    let extra = repo.write_object("blob", b"extra unreachable blob\n");
+    all_in_one_pack(&repo, &[&extra]);
+    repo.git(&["multi-pack-index", "write"]);
+    repo.bolt(&["verify"]).ok();
+
+    let midx_path = repo.join(".git/objects/pack/multi-pack-index");
+    let mut raw = fs::read(&midx_path).unwrap();
+    let nchunks = usize::from(raw[6]);
+    let mut oidf_range = None;
+    for i in 0..nchunks {
+        let at = 12 + i * 12;
+        let id = &raw[at..at + 4];
+        let start = u64::from_be_bytes(raw[at + 4..at + 12].try_into().unwrap()) as usize;
+        let end = u64::from_be_bytes(raw[at + 16..at + 24].try_into().unwrap()) as usize;
+        if id == b"OIDF" {
+            oidf_range = Some((start, end));
+        }
+    }
+    let (oidf_s, oidf_e) = oidf_range.expect("OIDF chunk present");
+    let total = u32::from_be_bytes(raw[oidf_e - 4..oidf_e].try_into().unwrap());
+    assert!(total >= 2);
+    // Keep OIDF monotonic with the exact same total, but move the first non-zero bucket one slot
+    // earlier so its boundary OID has the wrong leading byte.
+    let first_nonzero = (0..256).find(|&b| u32::from_be_bytes(raw[oidf_s + b * 4..oidf_s + b * 4 + 4].try_into().unwrap()) > 0).unwrap();
+    if first_nonzero > 0 {
+        let c = u32::from_be_bytes(raw[oidf_s + first_nonzero * 4..oidf_s + first_nonzero * 4 + 4].try_into().unwrap());
+        raw[oidf_s + (first_nonzero - 1) * 4..oidf_s + first_nonzero * 4].copy_from_slice(&c.to_be_bytes());
+    } else {
+        raw[oidf_s..oidf_s + 4].copy_from_slice(&0u32.to_be_bytes());
+    }
+    fs::remove_file(&midx_path).unwrap();
+    fs::write(&midx_path, &raw).unwrap();
+    assert_has(&repo.bolt(&["verify"]).fails(1), &["OIDF fanout disagrees with OIDL"]);
+    fs::remove_file(&midx_path).unwrap();
+
+    // Incremental chain anomalies: blank lines, CRLF, mismatched trailer, duplicate layer hashes.
+    let chain_dir = repo.join(".git/objects/pack/multi-pack-index.d");
+    fs::create_dir_all(&chain_dir).unwrap();
+    let h = "ab".repeat(20);
+    let mut layer = minimal_midx_v1(0, None);
+    let len = layer.len();
+    layer[len - 20..].fill(0xcd);
+    fs::write(chain_dir.join(format!("multi-pack-index-{h}.midx")), &layer).unwrap();
+    fs::write(chain_dir.join("multi-pack-index-chain"), format!("{h}\n")).unwrap();
+    assert_has(&repo.bolt(&["verify"]).fails(1), &["multi-pack-index trailer does not match chain entry"]);
+
+    layer[len - 20..].fill(0xab);
+    fs::write(chain_dir.join(format!("multi-pack-index-{h}.midx")), &layer).unwrap();
+    for (bad_chain, want) in [
+        (format!("{h}\n\n"), "invalid multi-pack-index-chain entry"),
+        (format!("{h}\r\n"), "invalid multi-pack-index-chain entry"),
+        (format!("{h}\n{h}\n"), "duplicate multi-pack-index-chain entry"),
+    ] {
+        fs::write(chain_dir.join("multi-pack-index-chain"), bad_chain).unwrap();
+        assert_has(&repo.bolt(&["verify"]).fails(1), &[want]);
+    }
+}
+
+/// On case-sensitive filesystems, placing a benign uppercase decoy loose object (`objects/AB/cdef...`)
+/// alongside a colliding canonical lowercase loose object (`objects/ab/cdef...`) must not shadow the
+/// canonical copy or blind duplicate-object detection.
+#[test]
+fn decoy_uppercase_loose_object_cannot_shadow_canonical_loose_collision() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("decoy-shadow");
+    let probe = repo.join(".git/case-probe");
+    fs::create_dir_all(&probe).unwrap();
+    fs::write(probe.join("a"), b"lower").unwrap();
+    let case_insensitive = probe.join("A").exists();
+    let _ = fs::remove_dir_all(&probe);
+    if case_insensitive {
+        // Case-insensitive filesystem cannot hold both `ab/...` and `AB/...` simultaneously;
+        // the pure unit test in `src/copies.rs` covers `Store::LooseFile` on every OS.
+        return;
+    }
+
+    repo.commit("f.txt", "good\n");
+    let good = repo.id("HEAD:f.txt");
+    let good_loose = repo.join(".git/objects").join(&good[..2]).join(&good[2..]);
+    let good_bytes = fs::read(&good_loose).unwrap();
+    let evil = repo.write_object("blob", b"evil\n");
+    let evil_loose = repo.join(".git/objects").join(&evil[..2]).join(&evil[2..]);
+    let evil_bytes = fs::read(&evil_loose).unwrap();
+    let _ = fs::remove_file(&evil_loose);
+    all_in_one_pack(&repo, &[]);
+
+    // Place evil at canonical lowercase path and a benign decoy at an uppercase path for the same OID.
+    let upper_dir = repo.join(".git/objects").join(good[..2].to_ascii_uppercase());
+    let upper_file = upper_dir.join(good[2..].to_ascii_uppercase());
+    fs::create_dir_all(good_loose.parent().unwrap()).unwrap();
+    fs::create_dir_all(&upper_dir).unwrap();
+    fs::write(&good_loose, &evil_bytes).unwrap();
+    fs::write(&upper_file, &good_bytes).unwrap();
+    assert_has(&repo.bolt(&["verify"]).fails(2), &[TWICE, &good]);
+
+    // Even without any pack (only canonical lowercase vs uppercase loose copy), differing bytes fail exit 2.
+    let pack_dir = repo.join(".git/objects/pack");
+    for entry in fs::read_dir(&pack_dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert!(fs::read_dir(&pack_dir).unwrap().next().is_none(), "objects/pack must be empty before loose-only check");
+    fs::write(&good_loose, &good_bytes).unwrap();
+    fs::write(&upper_file, &evil_bytes).unwrap();
+    assert_has(&repo.bolt(&["verify"]).fails(2), &[TWICE, &good]);
+}
